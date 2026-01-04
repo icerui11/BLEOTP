@@ -1,0 +1,26 @@
+# West
+.west/
+modules/
+tools/
+bootloader/
+
+# Build
+*/build/
+build/
+*.hex
+*.elf
+*.bin
+*.map
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.DocumentRevisions-V100
+.fseventsd
+.Spotlight-V100
+.TemporaryItems
+.Trashes
+.VolumeIcon.icns
+.com.apple.timemachine.donotpresent

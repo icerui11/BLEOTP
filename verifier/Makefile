@@ -19,10 +19,12 @@ build:
 		-w $(WORK_DIR)/verifier \
 		-e ZEPHYR_BASE=$(WORK_DIR)/zephyr \
 		$(DOCKER_IMG) \
-		west build -p auto -b $(BOARD) -d $(BUILD_DIR) .
+		/bin/bash -c "cmake -B $(BUILD_DIR) -GNinja -DBOARD=$(BOARD) . && ninja -C $(BUILD_DIR)"
 
 clean:
 	rm -rf $(BUILD_DIR)
 
 flash:
-	nrfjprog --program $(BUILD_DIR)/zephyr/zephyr.hex --sectorerase --verify -r
+	nrfutil device program --firmware $(BUILD_DIR)/zephyr/zephyr.hex --options chip_erase_mode=ERASE_RANGES_TOUCHED_BY_FIRMWARE,verify=VERIFY_READ,reset=RESET_SYSTEM
+
+flask: flash
