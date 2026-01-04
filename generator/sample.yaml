@@ -1,0 +1,8 @@
+sample:
+  name: OTP Generator (TOTP)
+common:
+  harness: console
+  tags: otp totp crypto
+  platforms:
+    - native_posix
+    - cc2652r1_launchxl

@@ -1,0 +1,350 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Espruino TOTP Verifier (WebBLE)</title>
+  <style>
+    body { font-family: sans-serif; margin: 1.5rem; color: #222; }
+    h1 { margin-top: 0; }
+    button { padding: 0.5rem 1rem; margin-right: 0.5rem; }
+    .status { padding: 0.5rem; border-radius: 6px; display: inline-block; }
+    .ok { background: #e6ffed; color: #135c24; }
+    .warn { background: #fff5cc; color: #8a6d00; }
+    .bad { background: #ffecec; color: #b00020; }
+    .mono { font-family: "SFMono-Regular", Consolas, monospace; }
+    label { display: block; margin: 0.5rem 0 0.25rem; }
+    #log { border: 1px solid #ccc; border-radius: 4px; padding: 0.5rem; height: 160px; overflow: auto; font-size: 0.9rem; background: #fafafa; }
+    #codes { margin-top: 1rem; }
+  </style>
+</head>
+<body>
+  <h1>Espruino TOTP Verifier</h1>
+  <p>Connect via Web Bluetooth, sync time to the device, and verify TOTP codes.</p>
+
+  <label for="secret">Shared secret (Base32, no padding):</label>
+  <input id="secret" type="text" size="42" placeholder="Paste device Base32 secret" />
+  <div style="margin:0.5rem 0 1rem; font-size:0.9rem; color:#555;">Secret is stored locally in your browser for convenience.</div>
+
+  <button id="connect">Connect</button>
+  <button id="disconnect" disabled>Disconnect</button>
+  <span id="conn-status" class="status warn">Disconnected</span>
+
+  <div id="codes">
+    <p>Local code: <span id="local-code" class="mono">------</span></p>
+    <p>Device code: <span id="device-code" class="mono">------</span></p>
+    <p>Result: <span id="result" class="status warn">Waiting</span></p>
+  </div>
+
+  <h3>Log</h3>
+  <div id="log" class="mono"></div>
+
+  <script>
+    const SERVICE_UUID = "c0de0001-5bda-4f66-b1f0-94d0e4f2a0c8";
+    const TX_UUID = "c0de0002-5bda-4f66-b1f0-94d0e4f2a0c8"; // notify from device
+    const RX_UUID = "c0de0003-5bda-4f66-b1f0-94d0e4f2a0c8"; // write to device
+    const TIME_STEP = 15;
+    const DIGITS = 6;
+
+    // Hardcoded secret to match device
+    const DEFAULT_SECRET_B32 = "24Q7ECWRHG6V524FLBBO63P4YHNT77IU";
+
+    const secretInput = document.getElementById("secret");
+    const connStatus = document.getElementById("conn-status");
+    const disconnectBtn = document.getElementById("disconnect");
+    const localCodeEl = document.getElementById("local-code");
+    const deviceCodeEl = document.getElementById("device-code");
+    const resultEl = document.getElementById("result");
+    const logEl = document.getElementById("log");
+
+    let secretBytes = new Uint8Array(0);
+    let txChar = null;
+    let rxChar = null;
+    let device = null;
+    let lineBuffer = "";
+
+    function log(msg) {
+      const line = `[${new Date().toLocaleTimeString()}] ${msg}`;
+      logEl.textContent = `${line}\n${logEl.textContent}`.slice(0, 4000);
+    }
+
+    function setStatus(text, cls) {
+      connStatus.textContent = text;
+      connStatus.className = `status ${cls}`;
+    }
+
+    function persistSecret() {
+      localStorage.setItem("totp-base32", secretInput.value.trim());
+    }
+
+    function loadSecretInput() {
+      const saved = localStorage.getItem("totp-base32");
+      if (saved) {
+        secretInput.value = saved;
+      } else {
+        secretInput.value = DEFAULT_SECRET_B32;
+      }
+      updateSecretBytes();
+    }
+
+    function updateSecretBytes() {
+      const b32 = secretInput.value.trim();
+      persistSecret();
+      if (!b32) {
+        secretBytes = new Uint8Array(0);
+        return;
+      }
+      secretBytes = base32Decode(b32);
+    }
+
+    secretInput.addEventListener("change", updateSecretBytes);
+    secretInput.addEventListener("keyup", updateSecretBytes);
+
+    async function connect() {
+      try {
+        setStatus("Requesting device...", "warn");
+        device = await navigator.bluetooth.requestDevice({
+          acceptAllDevices: true,
+          optionalServices: [SERVICE_UUID]
+        });
+        log(`Device selected: ${device.name || "(no name)"}`);
+
+        log("Connecting GATT...");
+        const server = await device.gatt.connect();
+
+        log("Getting service...");
+        const service = await server.getPrimaryService(SERVICE_UUID);
+
+        log("Getting characteristics...");
+        txChar = await service.getCharacteristic(TX_UUID);
+        rxChar = await service.getCharacteristic(RX_UUID);
+
+        log("Starting notifications...");
+        await txChar.startNotifications();
+        txChar.addEventListener("characteristicvaluechanged", onNotification);
+        device.addEventListener("gattserverdisconnected", onDisconnect);
+
+        await sendTimestamp();
+        setStatus("Connected", "ok");
+        disconnectBtn.disabled = false;
+        log("Connected and time synchronized");
+      } catch (err) {
+        setStatus("Disconnected", "bad");
+        log(`Connection failed: ${err.message || err}`);
+      }
+    }
+
+    function onDisconnect() {
+      setStatus("Disconnected", "bad");
+      txChar = rxChar = null;
+      disconnectBtn.disabled = true;
+      log("Device disconnected");
+    }
+
+    async function sendTimestamp() {
+      if (!rxChar) return;
+      const now = Date.now();
+      const data = new TextEncoder().encode(now.toString());
+      if (rxChar.writeValueWithoutResponse) {
+        await rxChar.writeValueWithoutResponse(data);
+      } else {
+        await rxChar.writeValue(data);
+      }
+      log(`Sent time sync: ${now}`);
+    }
+
+    function onNotification(event) {
+      const chunk = new TextDecoder("utf-8").decode(event.target.value);
+      lineBuffer += chunk;
+      const parts = lineBuffer.split(/\r?\n/);
+      lineBuffer = parts.pop();
+      parts.forEach(handleDeviceCode);
+    }
+
+    function handleDeviceCode(code) {
+      const cleaned = code.trim();
+      if (!cleaned) return;
+      deviceCodeEl.textContent = cleaned;
+      const verdict = verifyCode(cleaned);
+      if (verdict) {
+        resultEl.textContent = "ACCEPT";
+        resultEl.className = "status ok";
+      } else {
+        resultEl.textContent = "REJECT";
+        resultEl.className = "status bad";
+      }
+      log(`Device code ${cleaned} -> ${verdict ? "ACCEPT" : "REJECT"}`);
+    }
+
+    function verifyCode(code) {
+      if (!secretBytes.length) return false;
+      const now = Math.floor(Date.now() / 1000);
+      const valid = [
+        totpGenerate(secretBytes, now - TIME_STEP),
+        totpGenerate(secretBytes, now),
+        totpGenerate(secretBytes, now + TIME_STEP)
+      ];
+      return valid.indexOf(code) !== -1;
+    }
+
+    function rotateLeft(x, n) {
+      return ((x << n) | (x >>> (32 - n))) >>> 0;
+    }
+
+    function sha1(bytes) {
+      const words = [];
+      for (let i = 0; i < bytes.length; i++) {
+        const w = i >> 2;
+        const shift = 24 - (i % 4) * 8;
+        words[w] = (words[w] || 0) | (bytes[i] << shift);
+      }
+      const ml = bytes.length * 8;
+      words[bytes.length >> 2] = (words[bytes.length >> 2] || 0) | (0x80 << (24 - (bytes.length % 4) * 8));
+      const l = (((bytes.length + 8) >> 6) << 4) + 15;
+      words[l] = ml;
+
+      let h0 = 0x67452301,
+        h1 = 0xefcdab89,
+        h2 = 0x98badcfe,
+        h3 = 0x10325476,
+        h4 = 0xc3d2e1f0;
+
+      const w = new Uint32Array(80);
+      for (let i = 0; i < words.length; i += 16) {
+        for (let t = 0; t < 16; t++) w[t] = words[i + t] || 0;
+        for (let t = 16; t < 80; t++) w[t] = rotateLeft(w[t - 3] ^ w[t - 8] ^ w[t - 14] ^ w[t - 16], 1);
+
+        let a = h0,
+          b = h1,
+          c = h2,
+          d = h3,
+          e = h4;
+        for (let t = 0; t < 80; t++) {
+          let f, k;
+          if (t < 20) {
+            f = (b & c) | (~b & d);
+            k = 0x5a827999;
+          } else if (t < 40) {
+            f = b ^ c ^ d;
+            k = 0x6ed9eba1;
+          } else if (t < 60) {
+            f = (b & c) | (b & d) | (c & d);
+            k = 0x8f1bbcdc;
+          } else {
+            f = b ^ c ^ d;
+            k = 0xca62c1d6;
+          }
+          const temp = (rotateLeft(a, 5) + f + e + k + w[t]) >>> 0;
+          e = d;
+          d = c;
+          c = rotateLeft(b, 30);
+          b = a;
+          a = temp;
+        }
+        h0 = (h0 + a) >>> 0;
+        h1 = (h1 + b) >>> 0;
+        h2 = (h2 + c) >>> 0;
+        h3 = (h3 + d) >>> 0;
+        h4 = (h4 + e) >>> 0;
+      }
+
+      const out = new Uint8Array(20);
+      const hs = [h0, h1, h2, h3, h4];
+      for (let i = 0; i < 5; i++) {
+        out[i * 4] = (hs[i] >>> 24) & 0xff;
+        out[i * 4 + 1] = (hs[i] >>> 16) & 0xff;
+        out[i * 4 + 2] = (hs[i] >>> 8) & 0xff;
+        out[i * 4 + 3] = hs[i] & 0xff;
+      }
+      return out;
+    }
+
+    function concatBytes(a, b) {
+      const out = new Uint8Array(a.length + b.length);
+      out.set(a, 0);
+      out.set(b, a.length);
+      return out;
+    }
+
+    function hmacSha1(key, msg) {
+      const blockSize = 64;
+      if (key.length > blockSize) key = sha1(key);
+      const oKey = new Uint8Array(blockSize);
+      const iKey = new Uint8Array(blockSize);
+      for (let i = 0; i < blockSize; i++) {
+        const b = key[i] || 0;
+        oKey[i] = b ^ 0x5c;
+        iKey[i] = b ^ 0x36;
+      }
+      const inner = sha1(concatBytes(iKey, msg));
+      return sha1(concatBytes(oKey, inner));
+    }
+
+    function dynamicTruncate(hmac) {
+      const offset = hmac[19] & 0x0f;
+      return (
+        ((hmac[offset] & 0x7f) << 24) |
+        (hmac[offset + 1] << 16) |
+        (hmac[offset + 2] << 8) |
+        hmac[offset + 3]
+      ) >>> 0;
+    }
+
+    function totpGenerate(secret, unixSeconds) {
+      let counter = Math.floor(unixSeconds / TIME_STEP);
+      const msg = new Uint8Array(8);
+      for (let i = 7; i >= 0; i--) {
+        msg[i] = counter & 0xff;
+        counter = Math.floor(counter / 256);
+      }
+      const hmac = hmacSha1(secret, msg);
+      const bin = dynamicTruncate(hmac);
+      const code = bin % 1000000;
+      return ("000000" + code).slice(-DIGITS);
+    }
+
+    function base32Decode(str) {
+      const clean = str.toUpperCase().replace(/[^A-Z2-7]/g, "");
+      const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+      let buffer = 0;
+      let bits = 0;
+      const out = [];
+      for (let i = 0; i < clean.length; i++) {
+        const val = alphabet.indexOf(clean[i]);
+        if (val < 0) continue;
+        buffer = (buffer << 5) | val;
+        bits += 5;
+        if (bits >= 8) {
+          bits -= 8;
+          out.push((buffer >>> bits) & 0xff);
+        }
+      }
+      return new Uint8Array(out);
+    }
+
+    function tickLocalCode() {
+      if (!secretBytes.length) {
+        localCodeEl.textContent = "(set secret)";
+        return;
+      }
+      const now = Math.floor(Date.now() / 1000);
+      const code = totpGenerate(secretBytes, now);
+      localCodeEl.textContent = code;
+    }
+
+    document.getElementById("connect").addEventListener("click", connect);
+    disconnectBtn.addEventListener("click", () => {
+      try {
+        if (device && device.gatt.connected) {
+          log("Disconnecting...");
+          device.gatt.disconnect();
+        }
+      } catch (e) {
+        log(`Disconnect error: ${e.message || e}`);
+      }
+    });
+    setInterval(tickLocalCode, 1000);
+    loadSecretInput();
+  </script>
+</body>
+</html>
